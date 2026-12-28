@@ -47,6 +47,8 @@
     h1 { margin: 0; font-size: clamp(28px, 4vw, 42px); letter-spacing: -.055em; line-height: 1.05; }
     .subline { margin: 9px 0 0; color: var(--muted); }
     .actions { display: flex; gap: 9px; flex-wrap: wrap; justify-content: flex-end; }
+    .auth-box { display: flex; align-items: center; gap: 8px; padding: 5px 7px 5px 11px; border: 1px solid var(--line); background: #f3f8f3; border-radius: 12px; }
+    .auth-status { max-width: 190px; color: var(--muted); font-size: 12px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .btn { border: 1px solid var(--line); background: #fff; color: var(--ink); border-radius: 12px; padding: 10px 14px; font-weight: 700; font-size: 14px; }
     .btn:hover { border-color: #aac5b0; background: #f4faf5; }
     .btn-primary { background: var(--green); border-color: var(--green); color: white; }
@@ -127,12 +129,12 @@
         <button class="nav-item" type="button" id="jumpTransactions"><span class="nav-icon">↗</span><span>Transactions</span></button>
         <button class="nav-item" type="button" id="jumpAdd"><span class="nav-icon">＋</span><span>Add entry</span></button>
       </nav>
-      <div class="aside-bottom"><strong>Private by default</strong>Records are saved in this browser only. Use Backup to keep a copy.</div>
+      <div class="aside-bottom"><strong>Private by default</strong>Sign in with Google to sync your private ledger across devices. Use Backup to keep a copy.</div>
     </aside>
     <main>
       <div class="topbar">
         <div><p class="eyebrow">Monthly overview</p><h1 id="monthTitle">December 2026</h1><p class="subline">A clear little picture of where your money is going.</p></div>
-        <div class="actions"><button class="btn" id="exportBtn" type="button">Export CSV</button><button class="btn" id="backupBtn" type="button">Backup data</button><button class="btn" id="restoreTopBtn" type="button">Restore backup</button><button class="btn btn-primary" id="addTopBtn" type="button">＋ Add transaction</button></div>
+        <div class="actions"><div class="auth-box"><span class="auth-status" id="authStatus">Sign in to sync</span><button class="btn" id="signInBtn" type="button">Sign in with Google</button></div><button class="btn" id="exportBtn" type="button">Export CSV</button><button class="btn" id="backupBtn" type="button">Backup data</button><button class="btn" id="restoreTopBtn" type="button">Restore backup</button><button class="btn btn-primary" id="addTopBtn" type="button">＋ Add transaction</button></div>
       </div>
       <section class="overview" aria-label="Monthly summary">
         <article class="card metric"><div class="metric-label">Available after expenses</div><div class="metric-value" id="netValue">₱0</div><div class="metric-note" id="netNote">Income minus expenses</div></article>
@@ -172,16 +174,50 @@
   </div>
   <div class="toast" id="toast" role="status"></div>
   <div class="modal-backdrop" id="importModal"><div class="modal"><h2 class="panel-title">Restore a backup</h2><p>Choose a Pocket Ledger JSON backup from your computer. It will replace the current records in this browser.</p><input type="file" id="backupFile" accept="application/json,.json" /><div class="modal-actions"><button class="btn" id="closeModal" type="button">Cancel</button><button class="btn btn-primary" id="restoreBtn" type="button">Restore backup</button></div></div></div>
+  <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore-compat.js"></script>
   <script>
-    const STORAGE_KEY = 'pocket-ledger-transactions-v1';
-    let transactions = loadTransactions();
+    const firebaseConfig = {
+      apiKey: 'AIzaSyB_iqN07cTYRWho4se3bdtUD0RtvDVnsgg',
+      authDomain: 'pocket-ledger-cc0e1.firebaseapp.com',
+      projectId: 'pocket-ledger-cc0e1',
+      storageBucket: 'pocket-ledger-cc0e1.firebasestorage.app',
+      messagingSenderId: '376928840401',
+      appId: '1:376928840401:web:6136516704a57522d6b3f0'
+    };
+    firebase.initializeApp(firebaseConfig);
+    const auth = firebase.auth();
+    const db = firebase.firestore();
+    const STORAGE_KEY = 'pocket-ledger-transactions-cache-v1';
+    let transactions = [];
+    let currentUser = null;
     let editingId = null;
     let selectedMonth = new Date().toISOString().slice(0, 7);
     const $ = (id) => document.getElementById(id);
     const peso = (n) => new Intl.NumberFormat('en-PH', { style: 'currency', currency: 'PHP', maximumFractionDigits: 2 }).format(Number(n) || 0);
     const monthName = (m) => new Date(m + '-01T12:00:00').toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-    function loadTransactions() { try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { return []; } }
-    function saveTransactions() { localStorage.setItem(STORAGE_KEY, JSON.stringify(transactions)); }
+    function cacheTransactions() { if (currentUser) localStorage.setItem(STORAGE_KEY + '-' + currentUser.uid, JSON.stringify(transactions)); }
+    function userTransactions() { return db.collection('users').doc(currentUser.uid).collection('transactions'); }
+    async function loadCloudTransactions() {
+      const snapshot = await userTransactions().orderBy('date', 'desc').get();
+      transactions = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      cacheTransactions();
+      render();
+    }
+    function updateAuthUI() {
+      $('authStatus').textContent = currentUser ? 'Synced as ' + (currentUser.email || 'Google user') : 'Sign in to sync across devices';
+      $('signInBtn').textContent = currentUser ? 'Sign out' : 'Sign in with Google';
+    }
+    auth.onAuthStateChanged(async user => {
+      currentUser = user;
+      updateAuthUI();
+      transactions = [];
+      render();
+      if (!user) return;
+      try { await loadCloudTransactions(); showToast('Your synced ledger is ready'); }
+      catch (error) { console.error(error); showToast('Could not load your synced data'); }
+    });
     function showToast(message) { const t = $('toast'); t.textContent = message; t.classList.add('show'); clearTimeout(window.toastTimer); window.toastTimer = setTimeout(() => t.classList.remove('show'), 2600); }
     function visibleTransactions() {
       const query = $('search').value.trim().toLowerCase(); const type = $('typeFilter').value; const category = $('categoryFilter').value;
@@ -211,17 +247,18 @@
     function escapeAttr(s) { return escapeHtml(s).replace(/`/g, '&#96;'); }
     function resetForm() { editingId = null; $('transactionForm').reset(); $('date').value = new Date().toISOString().slice(0,10); $('type').value = 'income'; document.querySelectorAll('.type-option').forEach((b,i) => b.classList.toggle('selected', i === 0)); $('formTitle').textContent = 'Add a transaction'; $('saveBtn').textContent = 'Save transaction'; $('cancelEdit').hidden = true; }
     function editTransaction(id) { const t = transactions.find(x => x.id === id); if (!t) return; editingId = id; $('date').value = t.date; $('description').value = t.description; $('amount').value = t.amount; $('category').value = t.category; $('account').value = t.account; $('notes').value = t.notes || ''; $('type').value = t.type; document.querySelectorAll('.type-option').forEach(b => b.classList.toggle('selected', b.dataset.type === t.type)); $('formTitle').textContent = 'Edit transaction'; $('saveBtn').textContent = 'Update transaction'; $('cancelEdit').hidden = false; $('addPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
-    function deleteTransaction(id) { const t = transactions.find(x => x.id === id); if (!t || !confirm('Delete “' + t.description + '”?')) return; transactions = transactions.filter(x => x.id !== id); saveTransactions(); render(); showToast('Transaction deleted'); }
+    async function deleteTransaction(id) { const t = transactions.find(x => x.id === id); if (!t || !confirm('Delete “' + t.description + '”?')) return; if (!currentUser) return showToast('Sign in with Google first'); try { await userTransactions().doc(id).delete(); transactions = transactions.filter(x => x.id !== id); cacheTransactions(); render(); showToast('Transaction deleted'); } catch (error) { console.error(error); showToast('Could not delete transaction'); } }
     window.editTransaction = editTransaction; window.deleteTransaction = deleteTransaction;
     document.querySelectorAll('.type-option').forEach(btn => btn.addEventListener('click', () => { document.querySelectorAll('.type-option').forEach(b => b.classList.remove('selected')); btn.classList.add('selected'); $('type').value = btn.dataset.type; }));
-    $('transactionForm').addEventListener('submit', (e) => { e.preventDefault(); const item = { id: editingId || crypto.randomUUID(), date: $('date').value, description: $('description').value.trim(), amount: Number($('amount').value), type: $('type').value, category: $('category').value.trim() || 'Unlabelled', account: $('account').value.trim(), notes: $('notes').value.trim(), createdAt: editingId ? (transactions.find(t => t.id === editingId)?.createdAt || Date.now()) : Date.now() }; if (!item.date || !item.description || !item.amount || item.amount < 0) return; if (editingId) transactions = transactions.map(t => t.id === editingId ? item : t); else transactions.push(item); saveTransactions(); selectedMonth = item.date.slice(0,7); resetForm(); render(); showToast(editingId ? 'Transaction updated' : 'Transaction saved'); });
+    $('transactionForm').addEventListener('submit', async (e) => { e.preventDefault(); if (!currentUser) return showToast('Sign in with Google before saving'); const wasEditing = Boolean(editingId); const item = { id: editingId || crypto.randomUUID(), date: $('date').value, description: $('description').value.trim(), amount: Number($('amount').value), type: $('type').value, category: $('category').value.trim() || 'Unlabelled', account: $('account').value.trim(), notes: $('notes').value.trim(), createdAt: editingId ? (transactions.find(t => t.id === editingId)?.createdAt || Date.now()) : Date.now() }; if (!item.date || !item.description || !item.amount || item.amount < 0) return; try { await userTransactions().doc(item.id).set(item); if (wasEditing) transactions = transactions.map(t => t.id === item.id ? item : t); else transactions.push(item); cacheTransactions(); selectedMonth = item.date.slice(0,7); resetForm(); render(); showToast(wasEditing ? 'Transaction updated' : 'Transaction saved'); } catch (error) { console.error(error); showToast('Could not save transaction'); } });
     $('cancelEdit').addEventListener('click', resetForm); $('monthPicker').addEventListener('change', e => { selectedMonth = e.target.value; render(); }); ['search','typeFilter','categoryFilter'].forEach(id => $(id).addEventListener('input', renderRows));
     $('addTopBtn').addEventListener('click', () => { resetForm(); $('addPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); $('description').focus(); }); $('jumpAdd').addEventListener('click', () => $('addTopBtn').click()); $('jumpTransactions').addEventListener('click', () => $('transactionsPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }));
     $('exportBtn').addEventListener('click', () => { const header = ['Date','Description','Type','Amount','Label','Account','Notes']; const body = transactions.map(t => [t.date,t.description,t.type,t.amount,t.category,t.account,t.notes].map(csv).join(',')); download([header.join(','), ...body].join('\n'), 'pocket-ledger-' + new Date().toISOString().slice(0,10) + '.csv', 'text/csv'); showToast('CSV exported'); });
     $('backupBtn').addEventListener('click', () => { download(JSON.stringify({ app: 'Pocket Ledger', version: 1, exportedAt: new Date().toISOString(), transactions }, null, 2), 'pocket-ledger-backup.json', 'application/json'); showToast('Backup downloaded'); });
     function csv(v) { return '"' + String(v ?? '').replace(/"/g, '""') + '"'; } function download(content, name, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([content], {type})); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 300); }
-    $('restoreTopBtn').addEventListener('click', () => $('importModal').classList.add('open')); $('closeModal').addEventListener('click', () => $('importModal').classList.remove('open')); $('restoreBtn').addEventListener('click', () => { const file = $('backupFile').files[0]; if (!file) return showToast('Choose a JSON backup first'); const reader = new FileReader(); reader.onload = () => { try { const data = JSON.parse(reader.result); if (!Array.isArray(data.transactions)) throw new Error(); transactions = data.transactions; saveTransactions(); render(); $('importModal').classList.remove('open'); showToast('Backup restored'); } catch { showToast('That backup could not be read'); } }; reader.readAsText(file); });
-    $('date').value = new Date().toISOString().slice(0,10); render();
+    $('restoreTopBtn').addEventListener('click', () => $('importModal').classList.add('open')); $('closeModal').addEventListener('click', () => $('importModal').classList.remove('open')); $('restoreBtn').addEventListener('click', async () => { const file = $('backupFile').files[0]; if (!file) return showToast('Choose a JSON backup first'); if (!currentUser) return showToast('Sign in with Google before restoring'); const reader = new FileReader(); reader.onload = async () => { try { const data = JSON.parse(reader.result); if (!Array.isArray(data.transactions)) throw new Error(); const batch = db.batch(); data.transactions.forEach(item => batch.set(userTransactions().doc(item.id || crypto.randomUUID()), item)); await batch.commit(); await loadCloudTransactions(); $('importModal').classList.remove('open'); showToast('Backup restored'); } catch (error) { console.error(error); showToast('That backup could not be restored'); } }; reader.readAsText(file); });
+    $('signInBtn').addEventListener('click', async () => { try { if (currentUser) await auth.signOut(); else await auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()); } catch (error) { console.error(error); showToast('Google sign-in was cancelled or failed'); } });
+    $('date').value = new Date().toISOString().slice(0,10); updateAuthUI(); render();
   </script>
 </body>
 </html>
